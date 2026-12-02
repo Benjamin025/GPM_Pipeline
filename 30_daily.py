@@ -595,8 +595,122 @@ class GPMHalfHourlyToMonthlyWorkflow:
             return False
     
     # =========================================================================
-    # PROCESSING METHODS: HALF-HOURLY TO MONTHLY
+    # PROCESSING METHODS: HALF-HOURLY TO MONTHLY - UPDATED WITH FIXES
     # =========================================================================
+    
+    def process_halfhourly_file_fixed(self, hdf5_path):
+        """Process a single half-hourly HDF5 file with proper fill value handling"""
+        try:
+            # Check file
+            if not hdf5_path.exists():
+                return None
+            
+            # Check file size
+            file_size = hdf5_path.stat().st_size / (1024 * 1024)
+            if file_size < 0.5:  # Skip files that are too small
+                return None
+            
+            # Open HDF5 file
+            with h5py.File(hdf5_path, 'r') as h5_file:
+                # Get precipitation data
+                if 'Grid' in h5_file:
+                    # Try different possible dataset names
+                    # precipitationCal is the CALIBRATED version (preferred)
+                    # precipitation is the UNCALIBRATED version
+                    # precipitationUncal is another uncalibrated version
+                    precip_datasets = ['precipitationCal', 'precipitation', 'precipitationUncal']
+                    precip_data = None
+                    dataset_name = None
+                    
+                    for dataset in precip_datasets:
+                        if dataset in h5_file['Grid']:
+                            try:
+                                precip_data = h5_file['Grid'][dataset][:]
+                                dataset_name = dataset
+                                print(f"    Using dataset: {dataset_name}")
+                                break
+                            except:
+                                continue
+                    
+                    if precip_data is None:
+                        return None
+                    
+                    try:
+                        lat = h5_file['Grid/lat'][:]
+                        lon = h5_file['Grid/lon'][:]
+                    except:
+                        # Alternative location
+                        lat = h5_file['Grid']['lat'][:]
+                        lon = h5_file['Grid']['lon'][:]
+                    
+                    # Get fill value and scaling attributes - CRITICAL!
+                    dataset_obj = h5_file['Grid'][dataset_name]
+                    
+                    # Check for fill value
+                    fill_value = dataset_obj.attrs.get('_FillValue', -9999.9)
+                    
+                    # Check for scale factor and offset (common in HDF5)
+                    scale_factor = dataset_obj.attrs.get('scale_factor', 1.0)
+                    offset = dataset_obj.attrs.get('offset', 0.0)
+                    
+                    # Check for valid range
+                    valid_min = dataset_obj.attrs.get('valid_min', -9999.9)
+                    valid_max = dataset_obj.attrs.get('valid_max', 9999.9)
+                    
+                    print(f"    Fill value: {fill_value}, Scale: {scale_factor}, Offset: {offset}")
+                    
+                    # Data shape is typically (1, 1800, 3600) - remove first dimension
+                    if len(precip_data.shape) == 3 and precip_data.shape[0] == 1:
+                        precip_2d = precip_data[0, :, :]
+                    else:
+                        precip_2d = precip_data
+                    
+                    # Apply scale factor and offset if they exist
+                    if scale_factor != 1.0 or offset != 0.0:
+                        print(f"    Applying scale factor {scale_factor} and offset {offset}")
+                        precip_2d = precip_2d * scale_factor + offset
+                    
+                    # Convert from mm/hr to mm per 30-minute period
+                    precip_mm_30min = precip_2d * 0.5
+                    
+                    # Handle fill values - IMPORTANT FIX!
+                    # Method 1: Replace fill values with NaN
+                    precip_clean = np.where(precip_mm_30min == fill_value, np.nan, precip_mm_30min)
+                    
+                    # Method 2: Also check for extreme values that might be fill values
+                    # Some datasets use very large negative numbers as fill
+                    precip_clean = np.where(precip_clean < -1000, np.nan, precip_clean)
+                    precip_clean = np.where(precip_clean > 10000, np.nan, precip_clean)  # 10,000 mm/month is extreme
+                    
+                    # Check data orientation and transpose if needed
+                    # GPM data is typically lat x lon (1800 x 3600)
+                    if precip_clean.shape[0] == len(lon) and precip_clean.shape[1] == len(lat):
+                        precip_clean = precip_clean.T
+                    
+                    # Quick sanity check
+                    valid_data = precip_clean[~np.isnan(precip_clean)]
+                    if len(valid_data) > 0:
+                        print(f"    Valid data range: {np.nanmin(precip_clean):.2f} to {np.nanmax(precip_clean):.2f} mm/30min")
+                    
+                    return {
+                        'data': precip_clean,
+                        'lat': lat,
+                        'lon': lon,
+                        'filename': hdf5_path.name,
+                        'dataset': dataset_name,
+                        'fill_value': fill_value,
+                        'scale_factor': scale_factor,
+                        'offset': offset
+                    }
+                else:
+                    print(f"  No 'Grid' group found in {hdf5_path.name}")
+                    return None
+                    
+        except Exception as e:
+            print(f"  Error processing {hdf5_path.name}: {str(e)[:100]}")
+            import traceback
+            traceback.print_exc()
+            return None
     
     def process_halfhourly_file(self, hdf5_path):
         """Process a single half-hourly HDF5 file and extract precipitation"""
@@ -639,8 +753,11 @@ class GPMHalfHourlyToMonthlyWorkflow:
                         lat = h5_file['Grid']['lat'][:]
                         lon = h5_file['Grid']['lon'][:]
                     
-                    # Get fill value
-                    fill_value = h5_file['Grid'][dataset_name].attrs.get('_FillValue', -9999.9)
+                    # Get fill value and scaling attributes
+                    dataset_obj = h5_file['Grid'][dataset_name]
+                    fill_value = dataset_obj.attrs.get('_FillValue', -9999.9)
+                    scale_factor = dataset_obj.attrs.get('scale_factor', 1.0)
+                    offset = dataset_obj.attrs.get('offset', 0.0)
                     
                     # Data shape is typically (1, 1800, 3600) - remove first dimension
                     if len(precip_data.shape) == 3 and precip_data.shape[0] == 1:
@@ -648,14 +765,21 @@ class GPMHalfHourlyToMonthlyWorkflow:
                     else:
                         precip_2d = precip_data
                     
+                    # Apply scale factor and offset if they exist
+                    if scale_factor != 1.0 or offset != 0.0:
+                        precip_2d = precip_2d * scale_factor + offset
+                    
                     # Convert from mm/hr to mm per 30-minute period
                     precip_mm_30min = precip_2d * 0.5
                     
-                    # Handle fill values
+                    # Handle fill values - use the fixed version
                     precip_clean = np.where(precip_mm_30min == fill_value, np.nan, precip_mm_30min)
                     
+                    # Also check for extreme values that might be fill values
+                    precip_clean = np.where(precip_clean < -1000, np.nan, precip_clean)
+                    precip_clean = np.where(precip_clean > 10000, np.nan, precip_clean)
+                    
                     # Check data orientation and transpose if needed
-                    # GPM data is typically lat x lon (1800 x 3600)
                     if precip_clean.shape[0] == len(lon) and precip_clean.shape[1] == len(lat):
                         precip_clean = precip_clean.T
                     
@@ -888,7 +1012,7 @@ class GPMHalfHourlyToMonthlyWorkflow:
                         month=month
                     )
                 
-                # Create metadata
+                # Create metadata with data interpretation
                 metadata_dir = self.dirs['metadata'] / str(year)
                 metadata_dir.mkdir(exist_ok=True)
                 metadata_path = metadata_dir / f"GPM_{year}_{month:02d}_metadata.txt"
@@ -1065,6 +1189,13 @@ class GPMHalfHourlyToMonthlyWorkflow:
                 f.write(f"Time Period: {year}-{month:02d}\n")
                 f.write(f"Processing Date: {dt.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
                 
+                f.write(f"Data Interpretation:\n")
+                f.write(f"  This GeoTIFF contains TOTAL monthly precipitation accumulation.\n")
+                f.write(f"  Each pixel value represents the sum of precipitation from all\n")
+                f.write(f"  half-hourly periods (48 per day) across the entire month.\n")
+                f.write(f"  Values are in mm/month, representing total depth of precipitation.\n")
+                f.write(f"  Conversion: hourly rate (mm/hr) * 0.5 hr * number of periods\n\n")
+                
                 f.write(f"Dataset Statistics:\n")
                 f.write(f"  Minimum precipitation: {stats['min']:.2f} mm\n")
                 f.write(f"  Maximum precipitation: {stats['max']:.2f} mm\n")
@@ -1088,6 +1219,167 @@ class GPMHalfHourlyToMonthlyWorkflow:
             
         except Exception as e:
             print(f"    Warning: Could not save metadata: {e}")
+    
+    # =========================================================================
+    # DIAGNOSTIC AND FIX METHODS
+    # =========================================================================
+    
+    def diagnose_data_issue(self, year=1999, month=1):
+        """Diagnose why we're getting negative precipitation values"""
+        print(f"\n🔍 DIAGNOSING DATA ISSUE FOR {year}-{month:02d}")
+        print("="*70)
+        
+        # Find files for this month
+        halfhourly_files = []
+        for file_info in self.get_existing_raw_files():
+            file_year = file_info['year']
+            file_day = file_info['day_of_year']
+            file_date = dt(file_year, 1, 1) + timedelta(days=file_day - 1)
+            
+            if file_date.year == year and file_date.month == month:
+                halfhourly_files.append(file_info['path'])
+        
+        print(f"Found {len(halfhourly_files)} files for {year}-{month:02d}")
+        
+        if not halfhourly_files:
+            print("No files found")
+            return
+        
+        # Check first 5 files in detail
+        for i, hdf5_file in enumerate(halfhourly_files[:5]):
+            print(f"\n--- File {i+1}: {hdf5_file.name} ---")
+            
+            try:
+                with h5py.File(hdf5_file, 'r') as h5_file:
+                    # List all groups
+                    print("HDF5 structure:")
+                    h5_file.visititems(lambda name, obj: print(f"  {name}: {type(obj).__name__}"))
+                    
+                    if 'Grid' in h5_file:
+                        print("\nGrid group contents:")
+                        for key in h5_file['Grid'].keys():
+                            print(f"  {key}:")
+                            dataset = h5_file['Grid'][key]
+                            if isinstance(dataset, h5py.Dataset):
+                                print(f"    Shape: {dataset.shape}")
+                                print(f"    Dtype: {dataset.dtype}")
+                                
+                                # Check attributes
+                                print(f"    Attributes:")
+                                for attr_name in dataset.attrs:
+                                    attr_value = dataset.attrs[attr_name]
+                                    print(f"      {attr_name}: {attr_value}")
+                                
+                                # Sample first few values
+                                if len(dataset.shape) >= 2:
+                                    sample = dataset[:3, :3]
+                                    print(f"    Sample values: {sample.ravel()[:9]}")
+                    
+            except Exception as e:
+                print(f"Error reading file: {e}")
+    
+    def test_single_file_processing(self, year=1999, day_of_year=1, halfhour_index=0):
+        """Test processing a single file to debug the negative values"""
+        print(f"\n🧪 TESTING SINGLE FILE PROCESSING")
+        print("="*70)
+        
+        # Get the file
+        day_dir = self.dirs['raw_halfhourly'] / str(year) / f"{day_of_year:03d}"
+        filename = self.get_halfhourly_filename(year, day_of_year, halfhour_index)
+        hdf5_path = day_dir / filename
+        
+        if not hdf5_path.exists():
+            print(f"File not found: {hdf5_path}")
+            return
+        
+        print(f"Processing: {filename}")
+        
+        # Use the fixed processing function
+        result = self.process_halfhourly_file_fixed(hdf5_path)
+        
+        if result:
+            print(f"\n✅ Processing successful")
+            print(f"Dataset used: {result['dataset']}")
+            print(f"Fill value: {result['fill_value']}")
+            print(f"Scale factor: {result['scale_factor']}")
+            print(f"Offset: {result['offset']}")
+            
+            data = result['data']
+            valid_data = data[~np.isnan(data)]
+            
+            if len(valid_data) > 0:
+                print(f"\nData statistics (mm/30min):")
+                print(f"  Min: {np.nanmin(data):.4f}")
+                print(f"  Max: {np.nanmax(data):.4f}")
+                print(f"  Mean: {np.nanmean(data):.4f}")
+                print(f"  Valid pixels: {len(valid_data):,}")
+                print(f"  NaN pixels: {np.sum(np.isnan(data)):,}")
+                
+                # Check for negative values
+                negative_count = np.sum(valid_data < 0)
+                if negative_count > 0:
+                    print(f"  ⚠️ WARNING: {negative_count} negative values found!")
+                    print(f"  Negative range: {np.min(valid_data[valid_data < 0]):.4f} to {np.max(valid_data[valid_data < 0]):.4f}")
+            else:
+                print("⚠️ No valid data found!")
+        else:
+            print("❌ Failed to process file")
+    
+    def test_monthly_concept(self):
+        """Test what the monthly GeoTIFF actually represents"""
+        print("\n🔍 Testing monthly concept...")
+        
+        # Simulate: 1 mm/hour rate for all half-hour periods
+        half_hour_value = 1.0 * 0.5  # mm/hour * 0.5 hour = 0.5 mm per half-hour
+        
+        # One day: 48 half-hour periods
+        daily_total = half_hour_value * 48  # = 24 mm/day
+        
+        # One month (30 days)
+        monthly_total = daily_total * 30  # = 720 mm/month
+        
+        print(f"  If constant rain at 1 mm/hour:")
+        print(f"  - Half-hour value: {half_hour_value:.2f} mm")
+        print(f"  - Daily total: {daily_total:.2f} mm")
+        print(f"  - Monthly total: {monthly_total:.2f} mm")
+        
+        # Check if this matches what you see in your GeoTIFFs
+        print(f"\n  Expected values in mm/month if summing rates:")
+        print(f"  - Light rain month: 50-100 mm/month")
+        print(f"  - Moderate rain month: 100-300 mm/month") 
+        print(f"  - Heavy rain month: 300-1000+ mm/month")
+    
+    def process_existing_month(self, year, month):
+        """Process existing downloaded files for a specific month"""
+        print(f"\n🔄 Processing existing files for {year}-{month:02d}")
+        print("-" * 50)
+        
+        # Find files for this month
+        halfhourly_files = []
+        for file_info in self.get_existing_raw_files():
+            file_year = file_info['year']
+            file_day = file_info['day_of_year']
+            file_date = dt(file_year, 1, 1) + timedelta(days=file_day - 1)
+            
+            if file_date.year == year and file_date.month == month:
+                halfhourly_files.append(file_info['path'])
+        
+        print(f"  Found {len(halfhourly_files)} files for {year}-{month:02d}")
+        
+        if not halfhourly_files:
+            print(f"  ❌ No files found for {year}-{month:02d}")
+            return None
+        
+        # Process month using the fixed processing
+        print("\n  Using fixed processing method...")
+        result = self.process_month_from_halfhourly(year, month, halfhourly_files)
+        
+        if result:
+            print(f"\n✅ SUCCESS: Processed {year}-{month:02d}")
+            return result
+        else:
+            print(f"\n❌ FAILED: Could not process {year}-{month:02d}")
+            return None
     
     def get_existing_months(self):
         """Get list of months that already have processed GeoTIFFs"""
@@ -1310,6 +1602,10 @@ def main():
     parser.add_argument('--end-year', type=int, default=2026, help='End year')
     parser.add_argument('--start-month', type=int, default=1, help='Start month')
     parser.add_argument('--end-month', type=int, default=12, help='End month')
+    parser.add_argument('--diagnose', action='store_true', help='Diagnose data issues')
+    parser.add_argument('--fix-process', action='store_true', help='Use fixed processing')
+    parser.add_argument('--process-month', type=int, nargs=2, metavar=('YEAR', 'MONTH'), 
+                       help='Process specific month (e.g., --process-month 1999 1)')
     
     # For simplicity, use sys.argv
     if len(sys.argv) > 1:
@@ -1319,6 +1615,18 @@ def main():
             workflow.run_test_workflow()
         elif args.debug:
             workflow.debug_filename_generation()
+        elif args.diagnose:
+            if args.process_month:
+                workflow.diagnose_data_issue(args.process_month[0], args.process_month[1])
+            else:
+                workflow.diagnose_data_issue()
+        elif args.fix_process:
+            if args.process_month:
+                workflow.process_existing_month(args.process_month[0], args.process_month[1])
+            else:
+                workflow.test_single_file_processing()
+        elif args.process_month:
+            workflow.process_existing_month(args.process_month[0], args.process_month[1])
         else:
             workflow.run_full_workflow(
                 start_year=args.start_year,
@@ -1336,8 +1644,11 @@ def main():
         print("  3. Run complete workflow (1999-2026)")
         print("  4. Custom workflow")
         print("  5. Check existing data")
+        print("  6. Diagnose data issues")
+        print("  7. Test single file processing")
+        print("  8. Process existing month")
         
-        choice = input("\nEnter choice (1-5): ").strip()
+        choice = input("\nEnter choice (1-8): ").strip()
         
         if choice == '1':
             workflow.run_test_workflow()
@@ -1394,6 +1705,19 @@ def main():
             print(f"\n  Files by year:")
             for y in sorted(years.keys()):
                 print(f"    {y}: {years[y]} files")
+        elif choice == '6':
+            year = int(input("Enter year to diagnose (e.g., 1999): "))
+            month = int(input("Enter month to diagnose (1-12): "))
+            workflow.diagnose_data_issue(year, month)
+        elif choice == '7':
+            year = int(input("Enter year (e.g., 1999): "))
+            day = int(input("Enter day of year (1-365): "))
+            halfhour = int(input("Enter half-hour index (0-47): "))
+            workflow.test_single_file_processing(year, day, halfhour)
+        elif choice == '8':
+            year = int(input("Enter year to process (e.g., 1999): "))
+            month = int(input("Enter month to process (1-12): "))
+            workflow.process_existing_month(year, month)
         else:
             print("Invalid choice")
 
